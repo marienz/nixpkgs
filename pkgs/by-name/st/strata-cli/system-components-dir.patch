@@ -1,0 +1,469 @@
+diff --git a/terminal/strata_control/engine_component.py b/terminal/strata_control/engine_component.py
+index 24b760b..53b6e3f 100644
+--- a/terminal/strata_control/engine_component.py
++++ b/terminal/strata_control/engine_component.py
+@@ -57,6 +57,7 @@ READABLE_SCHEMAS = (1, 2)           # schema 1 (S3's first packages: no archs/mi
+ MANIFEST = "engine-component.json"
+ COMPONENT_ID = "strata-engine"
+ ENV_DIR = "STRATA_COMPONENTS_DIR"
++ENV_SYSTEM_DIR = "STRATA_SYSTEM_COMPONENTS_DIR"
+ ENV_BACKEND = "STRATA_ENGINE_BACKEND"
+ ENV_REQUIRE_SIGNED = "STRATA_REQUIRE_SIGNED_COMPONENTS"
+ #: The updater's state (``strata update``, ``strata components rollback``) lives in the component folder; the only member the
+@@ -189,6 +190,40 @@ def components_dir(environ=None, *, windows: bool | None = None, home: Path | No
+     return Path(environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")) / "strata" / "components"
+ 
+ 
++def system_components_dirs(environ=None) -> list[Path]:
++    """Read-only system component roots from ``STRATA_SYSTEM_COMPONENTS_DIR`` (``os.pathsep``-separated, e.g. Nix store roots)."""
++    environ = os.environ if environ is None else environ
++    raw = environ.get(ENV_SYSTEM_DIR) or ""
++    dirs: list[Path] = []
++    seen: set[str] = set()
++    for part in raw.split(os.pathsep):
++        part = part.strip()
++        if not part:
++            continue
++        key = os.path.normpath(os.path.abspath(part))
++        if key not in seen:
++            seen.add(key)
++            dirs.append(Path(part))
++    return dirs
++
++
++def _same_path(a: Path, b: Path) -> bool:
++    return os.path.normpath(os.path.abspath(os.fspath(a))) == os.path.normpath(os.path.abspath(os.fspath(b)))
++
++
++def _system_roots_for(root: Path | None, component_id: str) -> list[Path]:
++    """Extra read-only roots to search beside ``root`` when ``root`` is the default components dir (or its shape subdir)."""
++    if component_id == COMPONENT_ID:
++        if root is None or _same_path(Path(root), components_dir()):
++            return system_components_dirs()
++        return []
++    from strata_control import shape_engine
++    shape = shape_engine.shape_of_component(component_id)
++    if shape and (root is None or _same_path(Path(root), shape_engine.root(shape))):
++        return [sys_root / shape_engine.DIR / shape for sys_root in system_components_dirs()]
++    return []
++
++
+ def engine_dir(root: Path | None = None) -> Path:
+     return (root or components_dir()) / "engine"
+ 
+@@ -1163,15 +1198,17 @@ def arch_native(archs, present: list[str]) -> bool:
+ 
+ # ----------------------------------------------------------------------------------------------- resolve
+ 
+-def scan(root: Path | None = None, component_id: str = COMPONENT_ID) -> tuple[list[EngineComponent], list[dict]]:
+-    """Every readable engine package in the folder, and the ones that were not (with the reason). `component_id`: see read_manifest."""
+-    folder = engine_dir(root)
++def _scan_one(folder: Path, component_id: str, seen_real: set[str]) -> tuple[list[EngineComponent], list[dict]]:
+     found, problems = [], []
+     try:
+         entries = sorted(item for item in folder.iterdir() if item.is_dir() and not item.name.startswith("."))
+     except OSError:
+         return [], []
+     for entry in entries[:64]:
++        real = os.path.normpath(os.path.realpath(entry))
++        if real in seen_real:
++            continue
++        seen_real.add(real)
+         try:
+             found.append(read_manifest(entry, component_id))
+         except ComponentProblem as exc:
+@@ -1179,6 +1216,23 @@ def scan(root: Path | None = None, component_id: str = COMPONENT_ID) -> tuple[li
+     return found, problems
+ 
+ 
++def scan(root: Path | None = None, component_id: str = COMPONENT_ID, *, include_system: bool = True) -> tuple[list[EngineComponent], list[dict]]:
++    """Every readable engine package in the folder, and the ones that were not (with the reason). `component_id`: see read_manifest."""
++    base = Path(root) if root is not None else components_dir()
++    roots = [base]
++    if include_system:
++        for extra in _system_roots_for(root, component_id):
++            if not any(_same_path(extra, existing) for existing in roots):
++                roots.append(extra)
++    found, problems = [], []
++    seen_real: set[str] = set()
++    for candidate in roots:
++        f, p = _scan_one(engine_dir(candidate), component_id, seen_real)
++        found.extend(f)
++        problems.extend(p)
++    return found, problems
++
++
+ def driver_notice(have: str | None, need: str) -> str:
+     """The plain sentence for an NVIDIA driver that is too old for every engine on this PC."""
+     major = str(need).split(".")[0]
+@@ -1344,12 +1398,18 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
+     found, problems = scan(base, component_id)
+     if not found and not problems:
+         msg = "the component folder holds no engine package"
+-        if component_id == COMPONENT_ID and (base / "shapes").is_dir():
++        if component_id == COMPONENT_ID:
+             # #10788: shapes/* engines exist (e.g. Qwen4 q4_lite) but generic components/engine/ is absent.
+-            try:
+-                has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
+-            except OSError:
+-                has_shapes = False
++            has_shapes = False
++            for candidate in [base, *_system_roots_for(base, component_id)]:
++                if not (candidate / "shapes").is_dir():
++                    continue
++                try:
++                    if any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (candidate / "shapes").iterdir() if p.is_dir()):
++                        has_shapes = True
++                        break
++                except OSError:
++                    continue
+             if has_shapes:
+                 msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
+         raise EngineMissing(msg, base)
+diff --git a/terminal/strata_control/shape_engine.py b/terminal/strata_control/shape_engine.py
+index 9bc020d..73172c7 100644
+--- a/terminal/strata_control/shape_engine.py
++++ b/terminal/strata_control/shape_engine.py
+@@ -228,13 +228,28 @@ def installed(shape: str, components: Path | None = None) -> list[ec.EngineCompo
+     return sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name))
+ 
+ 
++def _shapes_dirs(components: Path | None = None) -> list[Path]:
++    primary = shapes_dir(components)
++    dirs = [primary]
++    if components is None or ec._same_path(Path(components), ec.components_dir()):
++        for sys_root in ec.system_components_dirs():
++            cand = sys_root / DIR
++            if not any(ec._same_path(cand, existing) for existing in dirs):
++                dirs.append(cand)
++    return dirs
++
++
+ def installed_shapes(components: Path | None = None) -> list[str]:
+     """The shapes that have at least one readable engine package here."""
+-    try:
+-        names = sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
+-    except OSError:
+-        return []
+-    return [name for name in names if installed(name, components)]
++    names: set[str] = set()
++    for folder in _shapes_dirs(components):
++        try:
++            for d in folder.iterdir():
++                if d.is_dir() and valid(d.name):
++                    names.add(d.name)
++        except OSError:
++            continue
++    return [name for name in sorted(names) if installed(name, components)]
+ 
+ 
+ def newest_version(shape: str, components: Path | None = None) -> str | None:
+@@ -432,7 +447,7 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
+     `.updates/state.json` names them: the package a rollback or `strata components use` pinned, and the previous one a rollback returns to (#10015:
+     an update deleted the pinned package and left the pin naming nothing)."""
+     from strata_control import folder_use, longpath
+-    found, _ = ec.scan(shape_root, component_id(shape))
++    found, _ = ec.scan(shape_root, component_id(shape), include_system=False)
+     ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+     kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
+     removed = []
+diff --git a/terminal/tests/terminal/test_system_components_dir.py b/terminal/tests/terminal/test_system_components_dir.py
+new file mode 100644
+index 0000000..2ddaa0c
+--- /dev/null
++++ b/terminal/tests/terminal/test_system_components_dir.py
+@@ -0,0 +1,294 @@
++"""Read-only system component roots (STRATA_SYSTEM_COMPONENTS_DIR) beside the writable user components folder."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import stat
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++ROOT = Path(__file__).resolve().parents[2]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++from strata_control import components, engine_component as ec, shape_engine  # noqa: E402
++
++WINDOWS = os.name == "nt"
++HERE = components.host_platform()
++PC = "linux-x86_64" if HERE == "macos-arm64" else HERE
++EXE = "strata.exe" if WINDOWS else "strata"
++
++
++def _make_package(
++    dest_dir: Path,
++    *,
++    version: str = "0.1.96",
++    platform: str = PC,
++    backend: str = "hip",
++    archs: tuple[str, ...] = ("gfx1201",),
++    shape: str = "",
++    entry: str = EXE,
++    build_id: str = "nix-test-build",
++    variant: str = "",
++    min_runtime: str | None = None,
++    features: list[str] | None = None,
++) -> Path:
++    dest_dir.mkdir(parents=True, exist_ok=True)
++    payload = {
++        entry: f"fake-{shape or 'main'}-{version}-{backend}".encode("utf-8"),
++        "BUILD.json": json.dumps({"version": version, "archs": list(archs), "portable": True}).encode("utf-8"),
++    }
++    files = []
++    for rel, data in payload.items():
++        path = dest_dir / rel
++        path.write_bytes(data)
++        files.append({"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
++    if not WINDOWS:
++        (dest_dir / entry).chmod(0o755)
++    comp_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID
++    manifest: dict = {
++        "schema_version": ec.SCHEMA_VERSION,
++        "id": comp_id,
++        "name": comp_id,
++        "version": version,
++        "platform": platform,
++        "backend": backend,
++        "archs": list(archs),
++        "min_driver": {},
++        "build_id": build_id,
++        "entrypoint": entry,
++        "files": files,
++        "signature": None,
++    }
++    if shape:
++        manifest["shape"] = shape
++    if variant:
++        manifest["variant"] = variant
++    if min_runtime:
++        manifest["min_runtime"] = min_runtime
++    if features:
++        manifest["features"] = list(features)
++    (dest_dir / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
++    return dest_dir
++
++
++def _chmod_tree(root: Path, *, writable: bool) -> None:
++    if WINDOWS:
++        return
++    entries = list(root.rglob("*")) + [root]
++    if writable:
++        for p in reversed(entries):
++            if p.is_symlink():
++                continue
++            mode = p.stat().st_mode
++            p.chmod(mode | stat.S_IWUSR)
++    else:
++        for p in entries:
++            if p.is_symlink():
++                continue
++            mode = p.stat().st_mode
++            p.chmod(mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
++
++
++class SystemComponentsDirTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory(prefix="strata-syscomp-")
++        self.root = Path(self.tmp.name)
++        self.user_dir = self.root / "user-components"
++        self.user_dir.mkdir()
++        self.sys_root = self.root / "sys-components"
++        self.sys_root.mkdir()
++        self.readonly_trees: list[Path] = []
++        self.addCleanup(self._cleanup)
++        if PC != HERE:
++            patcher = mock.patch.object(ec, "host_platform", return_value=PC)
++            patcher.start()
++            self.addCleanup(patcher.stop)
++
++    def _cleanup(self):
++        for tree in self.readonly_trees:
++            if tree.exists():
++                _chmod_tree(tree, writable=True)
++        self.tmp.cleanup()
++
++    def _lock_readonly(self, tree: Path) -> None:
++        self.readonly_trees.append(tree)
++        _chmod_tree(tree, writable=False)
++
++    def test_readonly_system_root_main_and_shape_engine(self):
++        main_pkg = _make_package(
++            self.sys_root / "engine" / f"0.1.96-{PC}-hip",
++            version="0.1.96",
++            backend="hip",
++            archs=("gfx1201",),
++        )
++        shape_pkg = _make_package(
++            self.sys_root / "shapes" / "q4_lite" / "engine" / f"0.1.96-{PC}-hip",
++            version="0.1.96",
++            backend="hip",
++            archs=("gfx1201",),
++            shape="q4_lite",
++            min_runtime="0.1.84",
++            features=["strata_on_main"],
++        )
++        self._lock_readonly(self.sys_root)
++
++        env = {
++            ec.ENV_DIR: str(self.user_dir),
++            ec.ENV_SYSTEM_DIR: str(self.sys_root),
++            ec.ENV_BACKEND: "hip",
++            "STRATA_NO_AUTO_UPDATE": "1",
++        }
++        with mock.patch.dict(os.environ, env, clear=False), \
++             mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
++             mock.patch.object(ec, "hip_cards_present", return_value=[{"index": 0, "arch": "gfx1201", "vram_gb": 16.0, "cus": 64}]), \
++             mock.patch.object(ec, "runtime_version", return_value="0.1.96"):
++            found, problems = ec.scan()
++            self.assertEqual(problems, [])
++            self.assertEqual([item.root for item in found], [main_pkg])
++            self.assertEqual(ec.newest_installed_version(), "0.1.96")
++
++            resolved = ec.resolve(full=True, target=PC)
++            self.assertEqual(resolved.root, main_pkg)
++            self.assertEqual(resolved.exe, main_pkg / EXE)
++
++            expanded_main = ec.expand("component:strata-engine", full=True)
++            self.assertEqual(Path(expanded_main), main_pkg / EXE)
++
++            expanded_shape = ec.expand("component:strata-q4-lite", full=True)
++            self.assertEqual(Path(expanded_shape), shape_pkg / EXE)
++
++            self.assertEqual(shape_engine.installed_shapes(), ["q4_lite"])
++            self.assertEqual([item.root for item in shape_engine.installed("q4_lite")], [shape_pkg])
++            self.assertEqual(shape_engine.find("q4_lite", full=True).root, shape_pkg)
++
++            rep = ec.status(full=True)
++            self.assertTrue(rep["usable"])
++            self.assertEqual(rep["problems"], [])
++            self.assertEqual(Path(rep["engine"]["root"]), main_pkg)
++            self.assertEqual(len(rep.get("shapes", [])), 1)
++            self.assertEqual(rep["shapes"][0]["shape"], "q4_lite")
++            self.assertTrue(rep["shapes"][0]["usable"])
++
++            ensured = shape_engine.ensure("q4_lite", "http://127.0.0.1:1/never-fetched", automatic=True)
++            self.assertEqual(ensured, shape_pkg / EXE)
++
++    @unittest.skipIf(WINDOWS, "symlink package root test targets POSIX/Nix layout")
++    def test_symlinked_package_directories_verify_full(self):
++        store_main = _make_package(
++            self.root / "nix-store-main" / f"0.1.96-{PC}-hip",
++            version="0.1.96",
++            backend="hip",
++            archs=("gfx1201",),
++        )
++        store_shape = _make_package(
++            self.root / "nix-store-q4lite" / f"0.1.96-{PC}-hip",
++            version="0.1.96",
++            backend="hip",
++            archs=("gfx1201",),
++            shape="q4_lite",
++        )
++        (self.sys_root / "engine").mkdir(parents=True)
++        (self.sys_root / "engine" / store_main.name).symlink_to(store_main)
++        (self.sys_root / "shapes" / "q4_lite" / "engine").mkdir(parents=True)
++        (self.sys_root / "shapes" / "q4_lite" / "engine" / store_shape.name).symlink_to(store_shape)
++        self._lock_readonly(store_main.parent)
++        self._lock_readonly(store_shape.parent)
++        self._lock_readonly(self.sys_root)
++
++        env = {
++            ec.ENV_DIR: str(self.user_dir),
++            ec.ENV_SYSTEM_DIR: str(self.sys_root),
++            ec.ENV_BACKEND: "hip",
++        }
++        with mock.patch.dict(os.environ, env, clear=False), \
++             mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
++             mock.patch.object(ec, "runtime_version", return_value="0.1.96"):
++            chosen = ec.resolve(full=True, target=PC)
++            self.assertEqual(chosen.exe.resolve(), (store_main / EXE).resolve())
++            chosen_shape = shape_engine.find("q4_lite", full=True)
++            self.assertEqual(chosen_shape.exe.resolve(), (store_shape / EXE).resolve())
++
++    def test_explicit_staging_or_custom_root_does_not_scan_system_dirs(self):
++        _make_package(self.sys_root / "engine" / f"0.1.96-{PC}-hip", version="0.1.96", backend="hip", archs=("gfx1201",))
++        _make_package(
++            self.sys_root / "shapes" / "q4_lite" / "engine" / f"0.1.96-{PC}-hip",
++            version="0.1.96",
++            backend="hip",
++            archs=("gfx1201",),
++            shape="q4_lite",
++        )
++        staging = self.user_dir / ".s" / "deadbeef"
++        staging.mkdir(parents=True)
++
++        env = {
++            ec.ENV_DIR: str(self.user_dir),
++            ec.ENV_SYSTEM_DIR: str(self.sys_root),
++            ec.ENV_BACKEND: "hip",
++        }
++        with mock.patch.dict(os.environ, env, clear=False), \
++             mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]):
++            self.assertEqual(ec.scan(staging), ([], []))
++            with self.assertRaises(ec.EngineMissing):
++                ec.resolve(staging, backend="hip", target=PC)
++            self.assertEqual(shape_engine.installed_shapes(staging), [])
++            self.assertEqual(shape_engine.installed("q4_lite", staging), [])
++
++    def test_multiple_system_roots_and_user_precedence(self):
++        sys1 = self.root / "sys1"
++        sys2 = self.root / "sys2"
++        pkg_sys1 = _make_package(sys1 / "engine" / f"0.1.95-{PC}-hip", version="0.1.95", backend="hip", archs=("gfx1201",))
++        pkg_sys2 = _make_package(sys2 / "engine" / f"0.1.96-{PC}-hip", version="0.1.96", backend="hip", archs=("gfx1201",))
++        env = {
++            ec.ENV_DIR: str(self.user_dir),
++            ec.ENV_SYSTEM_DIR: os.pathsep.join([str(sys1), str(sys2), str(sys1)]),
++            ec.ENV_BACKEND: "hip",
++        }
++        with mock.patch.dict(os.environ, env, clear=False), \
++             mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), \
++             mock.patch.object(ec, "runtime_version", return_value="0.1.96"):
++            found, _ = ec.scan()
++            self.assertEqual([item.root for item in found], [pkg_sys1, pkg_sys2])
++            self.assertEqual(ec.resolve(full=True, target=PC).root, pkg_sys2)
++
++            # Equal-version package in user dir takes deterministic precedence over system dir.
++            pkg_user = _make_package(self.user_dir / "engine" / f"0.1.96-{PC}-hip", version="0.1.96", backend="hip", archs=("gfx1201",))
++            self.assertEqual(ec.resolve(full=True, target=PC).root, pkg_user)
++
++            # Pinned folder in user .updates/state.json overrides newer version.
++            state_dir = self.user_dir / ".updates"
++            state_dir.mkdir(exist_ok=True)
++            (state_dir / "state.json").write_text(json.dumps({"engine": {"pinned": pkg_sys1.name}}), encoding="utf-8")
++            self.assertEqual(ec.resolve(full=True, target=PC).root, pkg_sys1)
++
++    def test_shape_prune_ignores_readonly_system_engines(self):
++        sys_pkg = _make_package(
++            self.sys_root / "shapes" / "q4_lite" / "engine" / f"0.1.90-{PC}-hip",
++            version="0.1.90",
++            backend="hip",
++            archs=("gfx1201",),
++            shape="q4_lite",
++        )
++        self._lock_readonly(self.sys_root)
++        user_shape_root = shape_engine.root("q4_lite", self.user_dir)
++        _make_package(user_shape_root / "engine" / f"0.1.94-{PC}-hip", version="0.1.94", backend="hip", archs=("gfx1201",), shape="q4_lite")
++        _make_package(user_shape_root / "engine" / f"0.1.95-{PC}-hip", version="0.1.95", backend="hip", archs=("gfx1201",), shape="q4_lite")
++        keep = _make_package(user_shape_root / "engine" / f"0.1.96-{PC}-hip", version="0.1.96", backend="hip", archs=("gfx1201",), shape="q4_lite")
++
++        env = {
++            ec.ENV_DIR: str(self.user_dir),
++            ec.ENV_SYSTEM_DIR: str(self.sys_root),
++            ec.ENV_BACKEND: "hip",
++        }
++        with mock.patch.dict(os.environ, env, clear=False):
++            removed = shape_engine._prune(user_shape_root, "q4_lite", keep.name)
++            self.assertEqual(removed, [f"0.1.94-{PC}-hip"])
++            self.assertTrue(sys_pkg.exists())
++
++
++if __name__ == "__main__":
++    unittest.main()
